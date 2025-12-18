@@ -1,3 +1,54 @@
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js';
+import { getDatabase, ref, push, set } from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js';
+
+// Provide your Firebase web config here or via window.FIREBASE_CONFIG before this script loads.
+// You can find it in Firebase Console → Project settings → General → Your apps → Config.
+// For Firebase JS SDK v7.20.0 and later, measurementId is optional
+const firebaseConfig = {
+  apiKey: "AIzaSyBYvqi0G9xW8A9fw5SLr7QAC1yhybTEUjk",
+  authDomain: "tdinator-576a7.firebaseapp.com",
+  databaseURL: "https://tdinator-576a7-default-rtdb.firebaseio.com",
+  projectId: "tdinator-576a7",
+  storageBucket: "tdinator-576a7.appspot.com",
+  messagingSenderId: "632956965854",
+  appId: "1:632956965854:web:f9797c5d8803528d5b834f",
+  measurementId: "G-ZGPRP5L27G",
+};
+
+let rtdb = null;
+
+function hasValidFirebaseConfig(cfg) {
+  return cfg && cfg.apiKey && cfg.projectId && cfg.databaseURL && !cfg.apiKey.includes('REPLACE_ME');
+}
+
+function ensureRTDB() {
+  if (rtdb) return rtdb;
+  if (!hasValidFirebaseConfig(firebaseConfig)) {
+    console.warn('Firebase config missing; skipping Realtime Database writes.');
+    return null;
+  }
+  try {
+    const app = initializeApp(firebaseConfig);
+    rtdb = getDatabase(app);
+    return rtdb;
+  } catch (err) {
+    console.error('Firebase init failed', err);
+    return null;
+  }
+}
+
+async function saveClipToRTDB(record) {
+  const db = ensureRTDB();
+  if (!db) return;
+  try {
+    const clipsRef = ref(db, 'clips');
+    const newRef = push(clipsRef);
+    await set(newRef, record);
+  } catch (err) {
+    console.error('Realtime DB write failed', err);
+  }
+}
+
 async function apiGetRandomVideos(limit = 1) {
   const res = await fetch('/api/videos/random-live?limit=' + encodeURIComponent(limit));
   return res.json();
@@ -23,11 +74,33 @@ const endLabel = document.getElementById('end-label');
 const progressLabel = document.getElementById('progress-label');
 const controls = document.getElementById('controls');
 const skipBtn = document.getElementById('skip');
+const saveBtn = document.getElementById('save');
+const sendStatus = document.getElementById('send-status');
 
 let player = null;
 let duration = 0;
 let selected = false;
 let progressTimer = null;
+let isSending = false;
+let sentForClipKey = null;
+
+function setSendStatus(text, show = true) {
+  if (!sendStatus) return;
+  sendStatus.textContent = text;
+  sendStatus.style.display = show ? 'inline-block' : 'none';
+}
+
+function resetSendState() {
+  isSending = false;
+  sentForClipKey = null;
+  saveBtn.disabled = false;
+  saveBtn.textContent = 'Send clip';
+  setSendStatus('', false);
+}
+
+function clipKey(filename, start, end) {
+  return `${filename || ''}:${start}:${end}`;
+}
 
 function formatTime(sec) {
   const s = Math.max(0, Math.floor(sec));
@@ -119,6 +192,7 @@ async function loadRandom() {
     if (!vids || !vids.length) return;
     currentVideo = vids[0];
     selected = false;
+    resetSendState();
     selectBtn.textContent = 'Select this video';
     controls.classList.remove('active');
     createPlayer(currentVideo.filename);
@@ -131,6 +205,7 @@ selectBtn.addEventListener('click', () => {
   if (!currentVideo) return;
   selected = true;
   selectBtn.textContent = 'Selected';
+  resetSendState();
   // set clip to current playback position when selecting
   const currentTime = player?.getCurrentTime ? player.getCurrentTime() : 0;
   startSlider.value = Math.max(0, Math.min(currentTime, duration));
@@ -150,21 +225,47 @@ progress.addEventListener('input', () => {
 
 document.getElementById('save').addEventListener('click', async () => {
   if (!currentVideo || !selected) return;
+  if (isSending) return;
   const start = Number(startSlider.value || 0);
   let end = Number(endSlider.value || 0);
   if (end - start > 15) end = start + 15;
   const dur = Math.max(0, end - start);
+  const key = clipKey(currentVideo.filename, start, end);
+  if (sentForClipKey && sentForClipKey === key) return;
+
   const payload = {
     filename: currentVideo.filename,
     original_name: currentVideo.original_name,
+    video_url: `https://www.youtube.com/watch?v=${currentVideo.filename}`,
     mime: 'youtube/video',
     size: 0,
     title: currentVideo.title || 'untitled',
     description: currentVideo.description || '',
     start_sec: start,
+    end_sec: end,
     clip_duration: dur
   };
-  await apiInsertVideo(payload);
+
+  isSending = true;
+  saveBtn.disabled = true;
+  saveBtn.textContent = 'Sending...';
+  setSendStatus('', false);
+
+  try {
+    const saved = await apiInsertVideo(payload);
+    const record = { ...payload, id: saved?.id || null, created_at: saved?.created_at || new Date().toISOString() };
+    await saveClipToRTDB(record);
+    sentForClipKey = key;
+    saveBtn.textContent = 'Sent';
+    setSendStatus('Clip sent', true);
+  } catch (err) {
+    console.error('send clip failed', err);
+    saveBtn.disabled = false;
+    saveBtn.textContent = 'Send clip';
+    setSendStatus('Send failed', true);
+  } finally {
+    isSending = false;
+  }
 });
 
 // Load IFrame API then first video

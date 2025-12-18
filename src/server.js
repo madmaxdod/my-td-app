@@ -6,12 +6,14 @@ const cors = require('cors');
 const fetch = (...args) => import('node-fetch').then(({ default: f }) => f(...args));
 const WebSocket = require('ws');
 const db = require('./db/db');
+const { getFirestore } = require('./firebase');
 
 const app = express();
 app.use(cors());
 app.use(express.json());
 
 const PORT = process.env.PORT || 3000;
+const firestore = getFirestore();
 
 // Serve static client
 app.use(express.static(path.join(__dirname, 'public')));
@@ -20,9 +22,20 @@ app.use(express.static(path.join(__dirname, 'public')));
 const sseClients = new Set();
 
 // API: list videos
-app.get('/api/videos', (req, res) => {
+app.get('/api/videos', async (req, res) => {
   const limit = parseInt(req.query.limit || '100', 10);
   const offset = parseInt(req.query.offset || '0', 10);
+
+  if (firestore) {
+    try {
+      const snap = await firestore.collection('videos').orderBy('created_at', 'desc').offset(offset).limit(limit).get();
+      const rows = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      return res.json(rows);
+    } catch (err) {
+      console.error('Firestore read failed, falling back to SQLite', err);
+    }
+  }
+
   try {
     const rows = db.getVideos({ limit, offset });
     res.json(rows);
@@ -82,7 +95,16 @@ app.get('/api/videos/random-live', async (req, res) => {
 });
 
 // API: get single video
-app.get('/api/videos/:id', (req, res) => {
+app.get('/api/videos/:id', async (req, res) => {
+  if (firestore) {
+    try {
+      const doc = await firestore.collection('videos').doc(String(req.params.id)).get();
+      if (doc.exists) return res.json({ id: doc.id, ...doc.data() });
+    } catch (err) {
+      console.error('Firestore get failed, falling back to SQLite', err);
+    }
+  }
+
   try {
     const row = db.getVideoById(req.params.id);
     if (!row) return res.status(404).json({ error: 'not found' });
@@ -102,14 +124,29 @@ app.get('/api/health', (req, res) => {
 });
 
 // API: insert video metadata (expects JSON)
-app.post('/api/videos', (req, res) => {
-  const { filename, original_name, mime, size, title, description, start_sec, clip_duration } = req.body || {};
+app.post('/api/videos', async (req, res) => {
+  const { filename, original_name, mime, size, title, description, video_url, start_sec, end_sec } = req.body || {};
   if (!filename || !title) return res.status(400).json({ error: 'filename and title are required' });
+  if (!video_url) return res.status(400).json({ error: 'video_url is required' });
+
   const start = Number.isFinite(Number(start_sec)) ? Number(start_sec) : 0;
-  const dur = Number.isFinite(Number(clip_duration)) ? Number(clip_duration) : null;
-  if (dur !== null && dur > 15) return res.status(400).json({ error: 'clip_duration must be <= 15 seconds' });
+  const end = Number.isFinite(Number(end_sec)) ? Number(end_sec) : null;
+  const dur = end !== null ? Math.max(0, end - start) : null;
+  if (end !== null && end <= start) return res.status(400).json({ error: 'end_sec must be greater than start_sec' });
+  if (dur !== null && dur > 15) return res.status(400).json({ error: 'clip duration must be <= 15 seconds' });
+
   try {
-    const video = db.insertVideo({ filename, original_name, mime, size, title, description, start_sec: start, clip_duration: dur });
+    const video = db.insertVideo({ filename, original_name, mime, size, title, description, video_url, start_sec: start, end_sec: end, clip_duration: dur });
+
+    if (firestore) {
+      try {
+        const docId = String(video.id);
+        await firestore.collection('videos').doc(docId).set({ ...video, created_at: video.created_at || new Date().toISOString() });
+      } catch (err) {
+        console.error('Firestore write failed', err);
+      }
+    }
+
     // broadcast via WebSocket
     const payload = JSON.stringify({ type: 'new_video', video });
     if (wss && wss.clients) {
